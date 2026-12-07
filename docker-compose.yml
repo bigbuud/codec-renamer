@@ -1,7 +1,6 @@
 services:
   codec-renamer:
     image: ghcr.io/bigbuud/codec-renamer:latest
-    build: .   # lokaal bouwen i.p.v. pullen: docker compose up -d --build
     container_name: codec-renamer
     restart: unless-stopped
     ports:
