@@ -20,6 +20,8 @@ from flask import Flask, jsonify, render_template_string, request
 
 MEDIA_DIR = Path("/media")
 VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".m4v", ".ts", ".mov", ".webm"}
+# Bestanden naast de film die mee hernoemd worden (zelfde naam + eventuele taal/forced-deel)
+SIDECAR_EXTS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".smi", ".nfo"}
 
 VIDEO_TAGS = {
     "h264": "H264", "hevc": "H265", "h265": "H265", "av1": "AV1",
@@ -69,7 +71,7 @@ table{width:100%;border-collapse:collapse;background:var(--card);border-radius:1
 th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #232838;font-size:14px;vertical-align:top}
 th{background:#1c2130;color:var(--mut);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.05em}
 td .arrow{color:var(--mut)}
-.new{color:var(--ok);word-break:break-all}code{background:#0a0c10;padding:2px 6px;border-radius:4px;font-size:13px}
+.new{color:var(--ok);word-break:break-all}.side{color:var(--mut);font-size:12px;margin-top:3px;word-break:break-all}.new .side{color:#7bbf9c}code{background:#0a0c10;padding:2px 6px;border-radius:4px;font-size:13px}
 .tag{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px;margin:1px}
 .tag.v{background:#1d2c4d;color:#8db0ff}.tag.a{background:#2c2417;color:#e6c17a}
 .status{padding:10px 14px;border-radius:8px;margin-bottom:12px;display:none}
@@ -110,13 +112,13 @@ function render(){
   let changed=0;
   items.forEach((it,i)=>{
     const tr=document.createElement('tr');
-    const canRename=it.new_name&&it.new_name!==it.name;
+    const canRename=it.new_name&&it.new_name!==it.name&&!it.conflict;
     if(canRename)changed++;
     const codec=(it.vtag?'<span class="tag v">'+esc(it.vtag)+'</span>':'')+(it.atag?' <span class="tag a">'+esc(it.atag)+'</span>':'')+(it.extra||[]).map(e=>' <span class="tag a">'+esc(e)+'</span>').join('');
     tr.innerHTML='<td>'+(canRename?'<input type="checkbox" class="pick" data-i="'+i+'">':'')+'</td>'+
-      '<td><code>'+esc(it.name)+'</code></td>'+
+      '<td><code>'+esc(it.name)+'</code>'+(it.sidecars||[]).map(n=>'<div class="side">+ '+esc(n)+'</div>').join('')+'</td>'+
       '<td>'+codec+'</td>'+
-      '<td class="new">'+(canRename?esc(it.new_name):'<span class="arrow">-</span>')+'</td>'+
+      '<td class="new">'+(it.new_name?esc(it.new_name)+(it.new_sidecars||[]).map(n=>'<div class="side">+ '+esc(n)+'</div>').join(''):'<span class="arrow">-</span>')+'</td>'+
       '<td>'+(it.error?'<span style="color:var(--err)">'+esc(it.error)+'</span>':canRename?'gereed':'ok')+'</td>';
     tb.appendChild(tr);
   });
@@ -130,7 +132,7 @@ async function applyAll(){
   document.getElementById('applyBtn').disabled=true;
   const r=await fetch('/api/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
-  if(j.error)show('err',j.error,'err');else show('ok',j.renamed+' bestanden hernoemd'+(j.errors?', '+j.errors+' fouten':''),'ok');
+  if(j.error)show('err',j.error,'err');else show(j.errors?'err':'ok',j.renamed+' films hernoemd'+(j.sidecars?' (+'+j.sidecars+' bijbehorende bestanden)':'')+(j.errors?', '+j.errors+' fouten':''),j.errors?'err':'ok');
   scan();
 }
 scan();
@@ -175,10 +177,34 @@ def build_new_name(stem: str, vtag: str | None, atag: str | None) -> str:
     return stem
 
 
+def sidecars_of(path: Path):
+    """Bijbehorende bestanden (ondertitels, nfo) van een video in dezelfde map.
+
+    'Film.mkv' -> 'Film.srt', 'Film.nl.srt', 'Film.en.forced.srt', 'Film.nfo'.
+    Heeft de map ook 'Film.Extended.mkv', dan hoort 'Film.Extended.nl.srt' bij die film
+    (langste passende bestandsnaam wint).
+    """
+    try:
+        entries = sorted(path.parent.iterdir())
+    except OSError:
+        return []
+    stems = [e.stem for e in entries
+             if e.is_file() and e.suffix.lower() in VIDEO_EXTS]
+    found = []
+    for e in entries:
+        if not e.is_file() or e.suffix.lower() not in SIDECAR_EXTS:
+            continue
+        owners = [st for st in stems if e.name.startswith(st + ".")]
+        if owners and max(owners, key=len) == path.stem:
+            found.append(e)
+    return found
+
+
 def scan_item(path: Path) -> dict:
     streams, err = ffprobe_streams(path)
     item = {"path": str(path), "name": path.name, "new_name": None,
-            "vtag": None, "atag": None, "extra": [], "error": err}
+            "vtag": None, "atag": None, "extra": [], "error": err,
+            "sidecars": [], "new_sidecars": [], "conflict": False}
     if not streams:
         return item
     videos = [s for s in streams if s.get("codec_type") == "video"
@@ -196,6 +222,13 @@ def scan_item(path: Path) -> dict:
     new_stem = build_new_name(path.stem, item["vtag"], item["atag"])
     target = path.with_name(new_stem + path.suffix)
     item["new_name"] = target.name if target != path else None
+    if item["new_name"]:
+        sides = sidecars_of(path)
+        item["sidecars"] = [x.name for x in sides]
+        item["new_sidecars"] = [new_stem + x.name[len(path.stem):] for x in sides]
+        if target.exists() or any((path.parent / n).exists() for n in item["new_sidecars"]):
+            item["conflict"] = True
+            item["error"] = item["error"] or "doelnaam bestaat al"
     return item
 
 
@@ -240,21 +273,34 @@ def api_apply():
             targets = list(iter_videos()) if MEDIA_DIR.is_dir() else []
         else:
             targets = [p for p in (safe_path(x) for x in paths) if p]
-        renamed = errors = 0
+        renamed = side_renamed = errors = 0
         for p in targets:
             item = scan_item(p)
             if not item["new_name"]:
                 continue
-            target = p.with_name(item["new_name"])
-            if target.exists():
+            if item["conflict"]:
                 errors += 1
                 continue
+            pairs = [(p, p.with_name(item["new_name"]))]
+            pairs += [(p.parent / old, p.parent / new)
+                      for old, new in zip(item["sidecars"], item["new_sidecars"])]
+            done = []
             try:
-                p.rename(target)
-                renamed += 1
+                for src, dst in pairs:
+                    src.rename(dst)
+                    done.append((src, dst))
             except OSError:
+                # alles of niets: draai al gedane hernoemingen terug
+                for src, dst in reversed(done):
+                    try:
+                        dst.rename(src)
+                    except OSError:
+                        pass
                 errors += 1
-        return jsonify({"renamed": renamed, "errors": errors})
+                continue
+            renamed += 1
+            side_renamed += len(pairs) - 1
+        return jsonify({"renamed": renamed, "sidecars": side_renamed, "errors": errors})
 
 
 if __name__ == "__main__":
