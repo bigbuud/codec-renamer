@@ -5,10 +5,8 @@ services:
     container_name: codec-renamer
     restart: unless-stopped
     ports:
-      - "8000:8000"
-    # Optioneel: draai als je Synology-gebruiker i.p.v. root, zodat hernoemde
-    # bestanden geen root-eigenaar krijgen. UID/GID opvragen via SSH: `id <gebruiker>`
-    # user: "1026:100"
+      - "7885:8000"
+    user: "1026:100"
     volumes:
       # wijzig dit pad naar je filmbibliotheek op de NAS (moet schrijfbaar zijn):
-      - /volume1/media/movies:/media
+      - /volume1/nas/video/film:/media
