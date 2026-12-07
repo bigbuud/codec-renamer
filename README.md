@@ -31,13 +31,13 @@ Update na een wijziging: `sudo docker compose pull && sudo docker compose up -d`
 
 ### Image via GitHub Actions
 
-Bij elke push naar `main` bouwt `.github/workflows/docker.yml` het image en zet het op `ghcr.io/bigbuud/coder-renamer:latest`. Zet het package na de eerste run op **public** (GitHub → Packages → package settings), anders moet je op de NAS eerst `docker login ghcr.io` doen.
+Bij elke push naar `main` bouwt `.github/workflows/docker.yml` het image en zet het op `ghcr.io/bigbuud/codec-renamer:latest`. Zet het package na de eerste run op **public** (GitHub → Packages → package settings), anders moet je op de NAS eerst `docker login ghcr.io` doen.
 
 ## Let op
 
 - De mediamap wordt **schrijfbaar** gemount; de container hernoemt echt bestanden.
 - Er is **geen login**. Zet poort 8000 niet open naar internet; gebruik het alleen in je LAN.
-- Alleen het videobestand wordt hernoemd, geen bijbehorende ondertitels (`.srt`) of `.nfo`-bestanden.
+- Bijbehorende bestanden met dezelfde naam worden **mee hernoemd**: `.srt`, `.ass`, `.ssa`, `.sub`, `.idx`, `.vtt`, `.sup`, `.smi` en `.nfo`, ook met taal- of forced-deel (`Film.nl.srt`, `Film.en.forced.srt`). Je ziet ze in het dashboard onder de bestandsnaam. Bestaat een nieuwe naam al, dan wordt die film overgeslagen en als fout gemeld. Lukt een hernoeming halverwege niet, dan wordt alles voor die film teruggedraaid. Bestanden als `poster.jpg` blijven ongemoeid.
 - Draait de container als root, dan blijven de rechten van de bestanden gelijk (hernoemen wijzigt geen eigenaar).
 
 ## CLI (zonder Docker)
