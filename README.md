@@ -5,6 +5,32 @@ Web-dashboard dat videobestanden op je NAS scant met `ffprobe`, de echte video- 
 
 Eerst zie je alleen een voorbeeld (dry run); er wordt pas iets hernoemd als je op **Alles hernoemen** klikt.
 
+## Gebruik
+
+1. Open het dashboard en klik je door de mappen onder `/media` (broodkruimels bovenaan, submappen als knoppen). Er wordt niets automatisch gescand.
+2. Kies een map en klik op **Scan deze map**. Met "inclusief submappen" (standaard aan) worden ook alle submappen gescand; zet het uit om alleen die ene map te doen.
+3. Controleer de voorstellen (nieuwe naam, plus de bijbehorende ondertitels), vink eventueel films aan en klik op **Alles hernoemen**. Zonder selectie worden alle wijzigbare films in de lijst hernoemd, niets daarbuiten.
+
+De app onthoudt de laatst gekozen map in je browser. Synology-systeemmappen (`@eaDir`, `#recycle`, `#snapshot`) en verborgen mappen (beginnen met een punt) worden altijd overgeslagen.
+
+## Wat er in de naam wordt aangepast
+
+Alles wordt uit de echte video gelezen (`ffprobe`), niet uit de bestaande naam:
+
+- **Resolutie** (`2160p`, `1080p`, `720p`, `576p`, `480p`) uit de beeldafmetingen. Ontbreekt ze in de naam, dan wordt ze toegevoegd; klopt ze niet (naam zegt `1080p`, bestand is 720p), dan wordt ze gecorrigeerd. Bij 2160p laat `4K`/`UHD` in de naam staan.
+- **Videocodec** (`H264`, `H265`, `AV1`, ...): een oude tag (`x264`, `HEVC`, ...) wordt vervangen, een ontbrekende wordt toegevoegd (na de bron, anders na de resolutie).
+- **Audiocodec**: een bestaande tag (`AC3`, `DD5.1`, `AAC`, ...) wordt vervangen. Een ontbrekende wordt niet toegevoegd.
+- **Jaar**: alleen toegevoegd als het in de mapnaam staat (`Titanic (1997)/Titanic.mkv`) en nog niet in de bestandsnaam zit.
+- Bron (`BluRay`, `WEB-DL`, ...) en releasegroep (`-RARBG`) staan niet in het bestand en blijven zoals ze in de naam staan.
+
+Voorbeelden:
+
+```
+Titanic (1997)/Titanic.mkv                  ->  Titanic.1997.1080p.H265.mkv
+Heat.1995.BluRay.x264-RARBG.mkv (1280x536)  ->  Heat.1995.720p.BluRay.H264-RARBG.mkv
+Film.1080p.x265.mkv (echt 720p, h264)       ->  Film.720p.H264.mkv
+```
+
 ## Inhoud van de repo
 
 ```
