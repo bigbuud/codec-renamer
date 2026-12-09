@@ -7,11 +7,20 @@ Eerst zie je alleen een voorbeeld (dry run); er wordt pas iets hernoemd als je o
 
 ## Gebruik
 
-1. Open het dashboard en klik je door de mappen onder `/media` (broodkruimels bovenaan, submappen als knoppen). Er wordt niets automatisch gescand.
-2. Kies een map en klik op **Scan deze map**. Met "inclusief submappen" (standaard aan) worden ook alle submappen gescand; zet het uit om alleen die ene map te doen.
-3. Controleer de voorstellen (nieuwe naam, plus de bijbehorende ondertitels), vink eventueel films aan en klik op **Alles hernoemen**. Zonder selectie worden alle wijzigbare films in de lijst hernoemd, niets daarbuiten.
+1. Open het dashboard. Je ziet de mappen onder `/media` als lijst met vinkjes. Er wordt niets automatisch gescand.
+2. **Mappen kiezen:** typ in het filterveld, klik op een beginletter (A, B, ..., 0-9, #), en gebruik **Selecteer zichtbare** om alles wat getoond wordt aan te vinken. Met het pijltje (`›`) open je een map om dieper te kijken.
+3. Klik op **Scan selectie**, of **Scan alles in deze map**. De scan draait op de server met een voortgangsbalk en resterende tijd; de resultaten verschijnen terwijl hij loopt. Je kunt de pagina sluiten en later terugkomen, de scan loopt door en de resultaten staan er weer. Met **Annuleren** stop je hem.
+4. Standaard zie je alleen films die hernoemd moeten worden (zet "alleen te hernoemen" uit voor alles) en kun je zoeken in de resultaten. Controleer de voorstellen, vink eventueel films aan en klik op **Alles hernoemen**. Zonder selectie worden alle getoonde, wijzigbare films hernoemd, na een bevestiging.
 
-De app onthoudt de laatst gekozen map in je browser. Synology-systeemmappen (`@eaDir`, `#recycle`, `#snapshot`) en verborgen mappen (beginnen met een punt) worden altijd overgeslagen.
+Voor grote bibliotheken (duizenden films): de scan probeert `WORKERS` (standaard 4) films tegelijk en onthoudt het resultaat per bestand (grootte + wijzigingsdatum) in een cache. Een volgende scan slaat alles over wat niet veranderd is en is dan in seconden klaar. Koppel `/data` aan een map op je NAS voor een cache die ook na het bijwerken van de container blijft bestaan:
+
+```yaml
+    volumes:
+      - /volume1/media/movies:/media
+      - /volume1/docker/codec-renamer:/data   # cache; moet schrijfbaar zijn voor de container-gebruiker
+```
+
+Zonder die koppeling werkt alles ook; de cache gaat dan verloren als de container opnieuw wordt gemaakt. Synology-systeemmappen (`@eaDir`, `#recycle`, `#snapshot`) en verborgen mappen worden altijd overgeslagen.
 
 ## Wat er in de naam wordt aangepast
 
@@ -21,12 +30,14 @@ Alles wordt uit de echte video gelezen (`ffprobe`), niet uit de bestaande naam:
 - **Videocodec** (`H264`, `H265`, `AV1`, ...): een oude tag (`x264`, `HEVC`, ...) wordt vervangen, een ontbrekende wordt toegevoegd (na de bron, anders na de resolutie).
 - **Audiocodec**: een bestaande tag (`AC3`, `DD5.1`, `AAC`, ...) wordt vervangen. Een ontbrekende wordt niet toegevoegd.
 - **Jaar**: alleen toegevoegd als het in de mapnaam staat (`Titanic (1997)/Titanic.mkv`) en nog niet in de bestandsnaam zit.
+- **Opmaak:** de titel houdt zijn spaties, vanaf jaar/resolutie/bron/codec worden de delen met punten verbonden (`12 Years a Slave.2013.1080p.H265`). Haakjes om het jaar verdwijnen.
 - Bron (`BluRay`, `WEB-DL`, ...) en releasegroep (`-RARBG`) staan niet in het bestand en blijven zoals ze in de naam staan.
 
 Voorbeelden:
 
 ```
 Titanic (1997)/Titanic.mkv                  ->  Titanic.1997.1080p.H265.mkv
+12 Years a Slave 2013 1080p H265.mkv        ->  12 Years a Slave.2013.1080p.H265.mkv
 Heat.1995.BluRay.x264-RARBG.mkv (1280x536)  ->  Heat.1995.720p.BluRay.H264-RARBG.mkv
 Film.1080p.x265.mkv (echt 720p, h264)       ->  Film.720p.H264.mkv
 ```
