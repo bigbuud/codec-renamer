@@ -10,19 +10,32 @@ Designed to run in Docker on a NAS. See README.md / docker-compose.yml.
 Requires: ffmpeg/ffprobe on PATH. Python 3.10+.
 """
 
+import base64
+import hashlib
+import hmac
+import html
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
+import struct
 import subprocess
+import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 
-from flask import Flask, jsonify, request
+import segno
+from flask import Flask, Response, jsonify, redirect, request, session
+from flask.sessions import SecureCookieSessionInterface
+from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash
 
 MEDIA_DIR = Path("/media")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
@@ -70,6 +83,332 @@ VTAG_RE = re.compile(r"\b(H264|H265|AV1|VP9|VP8|MPEG2|MPEG4|VC1)\b", re.IGNORECA
 
 app = Flask(__name__)
 _lock = threading.Lock()          # serialiseert hernoem-acties
+
+
+# ----------------------------------------------------------------------------
+# Beveiliging: wachtwoord + 2FA (TOTP, Google Authenticator) voor gebruik achter een proxy
+# ----------------------------------------------------------------------------
+AUTH_DISABLED = os.environ.get("AUTH_DISABLED", "") == "1"
+AUTH_USER = os.environ.get("AUTH_USER", "admin")
+AUTH_PASSWORD = os.environ.get("AUTH_PASSWORD", "")
+AUTH_PASSWORD_HASH = os.environ.get("AUTH_PASSWORD_HASH", "")
+SESSION_HOURS = max(1, int(os.environ.get("SESSION_HOURS", "12")))
+ISSUER = "Codec Renamer"
+
+if os.environ.get("TRUST_PROXY", "1") == "1":
+    # achter Nginx Proxy Manager: echte client-IP en https uit de X-Forwarded-* headers
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+
+def _load_secret_key():
+    env = os.environ.get("SECRET_KEY")
+    if env:
+        return env
+    f = DATA_DIR / "secret.key"
+    try:
+        if f.exists():
+            return f.read_text().strip()
+        key = secrets.token_hex(32)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        f.write_text(key)
+        f.chmod(0o600)
+        return key
+    except OSError:
+        return secrets.token_hex(32)       # sessies vervallen dan bij een herstart
+
+
+class _Sessions(SecureCookieSessionInterface):
+    def get_cookie_secure(self, app):      # 'Secure'-cookie zodra de verbinding https is
+        return request.is_secure
+
+
+app.session_interface = _Sessions()
+app.secret_key = _load_secret_key()
+app.config.update(SESSION_COOKIE_NAME="codec_session", SESSION_COOKIE_HTTPONLY=True,
+                  SESSION_COOKIE_SAMESITE="Lax",
+                  PERMANENT_SESSION_LIFETIME=timedelta(hours=SESSION_HOURS))
+
+
+def _valid_b32(v: str) -> bool:
+    try:
+        base64.b32decode(v + "=" * (-len(v) % 8), casefold=True)
+        return len(v) >= 16
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_totp_file = DATA_DIR / "totp.secret"
+_totp_secret = os.environ.get("TOTP_SECRET", "").replace(" ", "").upper() or None
+if _totp_secret and not _valid_b32(_totp_secret):
+    print("WAARSCHUWING: TOTP_SECRET is geen geldige base32-code, genegeerd.", file=sys.stderr)
+    _totp_secret = None
+if not _totp_secret:
+    try:
+        _totp_secret = _totp_file.read_text().strip().upper() or None
+    except OSError:
+        _totp_secret = None
+_pending = {"secret": None}       # secret tijdens het instellen van 2FA
+_last_counter = [0]               # voorkomt dat dezelfde code twee keer werkt
+
+
+def totp_secret():
+    return _totp_secret
+
+
+def totp_at(secret_b32: str, counter: int, digits: int = 6) -> str:
+    """RFC 6238 / RFC 4226 (HMAC-SHA1, 30 seconden)."""
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8), casefold=True)
+    h = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    o = h[-1] & 0x0F
+    code = (struct.unpack(">I", h[o:o + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def verify_totp(secret_b32: str, code: str, window: int = 1) -> bool:
+    code = re.sub(r"\s", "", code or "")
+    if not (code.isdigit() and len(code) == 6):
+        return False
+    now = int(time.time() // 30)
+    for off in range(-window, window + 1):
+        c = now + off
+        if hmac.compare_digest(totp_at(secret_b32, c), code):
+            if c <= _last_counter[0]:
+                return False              # code al gebruikt
+            _last_counter[0] = c
+            return True
+    return False
+
+
+def new_totp_secret() -> str:
+    return base64.b32encode(os.urandom(20)).decode().rstrip("=")
+
+
+def otpauth_uri(secret: str) -> str:
+    label = urllib.parse.quote(f"{ISSUER}:{AUTH_USER}")
+    return (f"otpauth://totp/{label}?secret={secret}"
+            f"&issuer={urllib.parse.quote(ISSUER)}&algorithm=SHA1&digits=6&period=30")
+
+
+def save_totp(secret: str) -> bool:
+    global _totp_secret
+    _totp_secret = secret
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _totp_file.write_text(secret)
+        _totp_file.chmod(0o600)
+        return True
+    except OSError:
+        return False
+
+
+def auth_configured() -> bool:
+    return bool(AUTH_PASSWORD or AUTH_PASSWORD_HASH)
+
+
+def check_password(pw: str) -> bool:
+    if AUTH_PASSWORD_HASH:
+        try:
+            return check_password_hash(AUTH_PASSWORD_HASH, pw)
+        except Exception:  # noqa: BLE001
+            return False
+    return hmac.compare_digest(AUTH_PASSWORD.encode(), pw.encode())
+
+
+# --- brute-force bescherming: per IP 5 mislukte pogingen en globaal 30 per 15 minuten
+_fails = {}
+_fails_lock = threading.Lock()
+_RL = (("ip", 5), ("*", 30))
+
+
+def _keys():
+    return {"ip": request.remote_addr or "?", "*": "*"}
+
+
+def blocked_for() -> int:
+    now = time.time()
+    with _fails_lock:
+        for kind, _ in _RL:
+            e = _fails.get(_keys()[kind])
+            if e and e["until"] > now:
+                return int(e["until"] - now) + 1
+    return 0
+
+
+def note_fail():
+    now = time.time()
+    with _fails_lock:
+        if len(_fails) > 2000:
+            for k in [k for k, e in _fails.items() if now - e["first"] > 3600 and e["until"] < now]:
+                del _fails[k]
+        for kind, limit in _RL:
+            e = _fails.setdefault(_keys()[kind], {"n": 0, "first": now, "until": 0})
+            if now - e["first"] > 900 and e["until"] < now:
+                e.update(n=0, first=now)
+            e["n"] += 1
+            if e["n"] >= limit:
+                e.update(until=now + 900, n=0, first=now)
+    time.sleep(0.4)                       # vertraagt raden
+
+
+def note_ok():
+    with _fails_lock:
+        _fails.pop(_keys()["ip"], None)
+
+
+AUTH_CSS = """
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#0f1115;color:#e6e8ee;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:20px}
+.box{background:#171a21;border:1px solid #232838;border-radius:12px;padding:28px;width:100%;max-width:380px}
+h1{font-size:18px;margin:0 0 18px}label{display:block;font-size:13px;color:#8b93a7;margin:12px 0 4px}
+input{width:100%;background:#0a0c10;border:1px solid #232838;color:#e6e8ee;padding:10px;border-radius:8px;font-size:15px}
+button{margin-top:18px;width:100%;background:#5b8cff;border:0;color:#fff;padding:11px;border-radius:8px;font-size:15px;cursor:pointer}
+.err{background:#2c1518;color:#e05d5d;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:14px}
+.note{color:#8b93a7;font-size:13px;margin-top:14px}code{background:#0a0c10;padding:2px 6px;border-radius:4px;word-break:break-all}
+.qr{background:#fff;border-radius:10px;padding:10px;display:flex;justify-content:center;margin:12px 0}.qr svg{width:100%;max-width:240px;height:auto}
+"""
+
+
+def auth_page(title: str, body: str, status: int = 200) -> Response:
+    out = ("<!doctype html><html lang='nl'><head><meta charset='utf-8'>"
+           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+           f"<title>{html.escape(title)}</title><style>{AUTH_CSS}</style></head>"
+           f"<body><div class='box'>{body}</div></body></html>")
+    return Response(out, status=status, mimetype="text/html")
+
+
+def err_html(err: str) -> str:
+    return f"<div class='err'>{html.escape(err)}</div>" if err else ""
+
+
+@app.before_request
+def _auth_gate():
+    p = request.path
+    if p == "/healthz" or AUTH_DISABLED:
+        return None
+    if not auth_configured():
+        return auth_page("Niet ingesteld", (
+            "<h1>🔒 Beveiliging niet ingesteld</h1>"
+            "<p>Stel in je compose-bestand <code>AUTH_PASSWORD</code> in (en eventueel "
+            "<code>AUTH_USER</code>) en start de container opnieuw.</p>"
+            "<p class='note'>Alleen op een vertrouwd netwerk zonder login: zet "
+            "<code>AUTH_DISABLED=1</code>.</p>"), 503)
+    if p in ("/login", "/setup-2fa", "/logout") or session.get("auth"):
+        return None
+    if p.startswith("/api/"):
+        return jsonify({"error": "niet ingelogd"}), 401
+    return redirect("/login")
+
+
+@app.after_request
+def _security_headers(r):
+    r.headers.setdefault("X-Frame-Options", "DENY")
+    r.headers.setdefault("X-Content-Type-Options", "nosniff")
+    r.headers.setdefault("Referrer-Policy", "no-referrer")
+    r.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+    if request.path.startswith("/api/") or request.path in ("/", "/login", "/setup-2fa"):
+        r.headers["Cache-Control"] = "no-store"
+    return r
+
+
+@app.route("/healthz")
+def healthz():
+    return "ok"
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if AUTH_DISABLED or session.get("auth"):
+        return redirect("/")
+    err = ""
+    secret = totp_secret()
+    if request.method == "POST":
+        wait = blocked_for()
+        if wait:
+            err = f"Te veel pogingen. Probeer het over {wait // 60 + 1} minuten opnieuw."
+        else:
+            u = request.form.get("username", "").strip()
+            ok = hmac.compare_digest(u.encode(), AUTH_USER.encode())
+            ok = check_password(request.form.get("password", "")) and ok
+            if ok and secret:
+                ok = verify_totp(secret, request.form.get("code", ""))
+            if ok:
+                note_ok()
+                session.clear()
+                session.permanent = True
+                if secret:
+                    session["auth"] = True
+                    return redirect("/")
+                session["enroll"] = True
+                return redirect("/setup-2fa")
+            note_fail()
+            err = "Onjuiste gegevens of code."
+    code_field = ("<label>Code uit je authenticator-app</label>"
+                  "<input name='code' inputmode='numeric' autocomplete='one-time-code' "
+                  "maxlength='7' placeholder='123456' required>") if secret else ""
+    note = "" if secret else ("<p class='note'>2FA is nog niet ingesteld. Na het inloggen koppel je "
+                              "je authenticator-app met een QR-code.</p>")
+    return auth_page("Inloggen", (
+        "<h1>🎬 Codec Renamer</h1>" + err_html(err) +
+        "<form method='post' action='/login'>"
+        "<label>Gebruikersnaam</label><input name='username' autocomplete='username' required autofocus>"
+        "<label>Wachtwoord</label><input name='password' type='password' autocomplete='current-password' required>"
+        + code_field + "<button type='submit'>Inloggen</button></form>" + note))
+
+
+@app.route("/setup-2fa", methods=["GET", "POST"])
+def setup_2fa():
+    if not session.get("enroll"):
+        return redirect("/login")
+    if totp_secret():                       # intussen al ingesteld
+        session.pop("enroll", None)
+        return redirect("/login")
+    if not _pending["secret"]:
+        _pending["secret"] = new_totp_secret()
+    secret = _pending["secret"]
+    err = ""
+    if request.method == "POST":
+        wait = blocked_for()
+        if wait:
+            err = f"Te veel pogingen. Probeer het over {wait // 60 + 1} minuten opnieuw."
+        elif verify_totp(secret, request.form.get("code", "")):
+            note_ok()
+            saved = save_totp(secret)
+            _pending["secret"] = None
+            session.pop("enroll", None)
+            session["auth"] = True
+            if saved:
+                return redirect("/")
+            return auth_page("2FA actief", (
+                "<h1>✅ 2FA is actief</h1><p>Let op: de code kon niet blijvend worden opgeslagen "
+                "(koppel een schrijfbare map aan <code>/data</code>). Zet anders deze regel in je "
+                "compose-bestand, anders moet je na een herstart opnieuw koppelen:</p>"
+                f"<p><code>TOTP_SECRET={html.escape(secret)}</code></p>"
+                "<p><a href='/' style='color:#8db0ff'>Doorgaan</a></p>"))
+        else:
+            note_fail()
+            err = "Onjuiste code. Controleer de tijd op je telefoon en probeer opnieuw."
+    qr = segno.make(otpauth_uri(secret), error="m").svg_inline(
+        scale=5, border=2, dark="#000000", light="#ffffff")
+    grouped = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
+    return auth_page("2FA instellen", (
+        "<h1>🔐 2FA instellen</h1>" + err_html(err) +
+        "<p>Scan deze QR-code met Google Authenticator (of Microsoft Authenticator, Aegis, 2FAS, ...) "
+        "en vul daarna de 6-cijferige code in.</p>"
+        f"<div class='qr'>{qr}</div>"
+        f"<p class='note'>Lukt scannen niet? Voer handmatig in: <code>{html.escape(grouped)}</code> "
+        "(tijdgebonden, 6 cijfers).</p>"
+        "<form method='post' action='/setup-2fa'><label>Code uit de app</label>"
+        "<input name='code' inputmode='numeric' autocomplete='one-time-code' maxlength='7' "
+        "placeholder='123456' required autofocus><button type='submit'>Bevestigen</button></form>"))
+
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return jsonify({"ok": True})
+
 
 
 # ----------------------------------------------------------------------------
@@ -194,7 +533,7 @@ td .arrow{color:var(--mut)}
 .footer{color:var(--mut);font-size:13px;margin-top:16px}
 </style></head><body>
 <header><h1>🎬 Codec Renamer Dashboard</h1>
-<button onclick="applyAll()" id="applyBtn" disabled>Alles hernoemen</button></header>
+@@LOGOUT@@<button onclick="applyAll()" id="applyBtn" disabled>Alles hernoemen</button></header>
 <main>
 <div id="status" class="status"></div>
 <div class="browser">
@@ -235,6 +574,8 @@ td .arrow{color:var(--mut)}
 Geselecteerde rijen worden meegepakt; zonder selectie worden alle getoonde, wijzigbare films hernoemd (je krijgt eerst een bevestiging).</p>
 </main>
 <script>
+const _fetch=window.fetch.bind(window);window.fetch=async(...a)=>{const r=await _fetch(...a);if(r.status===401){location.href='/login';}return r;};
+async function logout(){try{await fetch('/logout',{method:'POST'});}catch(e){}location.href='/login';}
 let cur='',dirs=[],dirLower=[],dirLetter=[],selDirs=new Set(),letter='';
 let items=[],pathIdx={},picked=new Set(),job='',since=0,timer=null,shown=300,running=false;
 const $=id=>document.getElementById(id);
@@ -795,7 +1136,8 @@ def patch_job(updated):
 # ----------------------------------------------------------------------------
 @app.route("/")
 def index():
-    return PAGE
+    btn = "" if AUTH_DISABLED else '<button class="ghost" onclick="logout()">Uitloggen</button>\n'
+    return PAGE.replace("@@LOGOUT@@", btn)
 
 
 @app.route("/api/dirs")
@@ -921,6 +1263,28 @@ def api_apply():
                         "failed": failed[:50], "updated": updated})
 
 
+def _cli():
+    """docker exec -it codec-renamer python app.py hash-password | new-totp"""
+    cmd = sys.argv[1]
+    if cmd == "hash-password":
+        import getpass
+        from werkzeug.security import generate_password_hash
+        pw = getpass.getpass("Wachtwoord: ")
+        print("\nAUTH_PASSWORD_HASH=" + generate_password_hash(pw))
+        print("(zet in een compose-bestand elke $ dubbel: $$)")
+    elif cmd == "new-totp":
+        sec = new_totp_secret()
+        uri = otpauth_uri(sec)
+        segno.make(uri, error="m").terminal(compact=True)
+        print("TOTP_SECRET=" + sec)
+        print(uri)
+    else:
+        print("Gebruik: python app.py [hash-password | new-totp]")
+
+
 if __name__ == "__main__":
-    # Dev only; the container runs waitress (see Dockerfile).
-    app.run(host="0.0.0.0", port=8000)
+    if len(sys.argv) > 1:
+        _cli()
+    else:
+        # Dev only; the container runs waitress (see Dockerfile).
+        app.run(host="0.0.0.0", port=8000)
