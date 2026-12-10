@@ -736,7 +736,7 @@ async function applyAll(){
   const side=idxs.reduce((n,i)=>n+(items[i].sidecars||[]).length,0);
   if(!confirm(idxs.length+' films hernoemen'+(side?' (+'+side+' bijbehorende bestanden)':'')+'?'))return;
   $('applyBtn').disabled=true;
-  let ren=0,sc=0,err=0,failed=[];
+  let ren=0,sc=0,err=0,failed=[],reasons={};
   for(let k=0;k<idxs.length;k+=200){
     const chunk=idxs.slice(k,k+200);
     msg('Bezig... '+Math.min(k+200,idxs.length)+' van '+idxs.length,'ok');
@@ -744,12 +744,13 @@ async function applyAll(){
     try{const r=await fetch('/api/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paths:chunk.map(i=>items[i].path)})});j=await r.json();}
     catch(e){err+=chunk.length;continue;}
     if(j.error){msg(j.error,'err');break;}
-    ren+=j.renamed;sc+=j.sidecars;err+=j.errors;failed=failed.concat(j.failed||[]);
+    ren+=j.renamed;sc+=j.sidecars;err+=j.errors;failed=failed.concat(j.failed||[]);Object.keys(j.reasons||{}).forEach(k=>{reasons[k]=(reasons[k]||0)+j.reasons[k];});
     (j.updated||[]).forEach(u=>{const ix=pathIdx[u.old];if(ix!==undefined){items[ix]=u.item;delete pathIdx[u.old];pathIdx[u.item.path]=ix;}});
   }
   picked=new Set();render();
   let t=ren+' films hernoemd'+(sc?' (+'+sc+' bijbehorende bestanden)':'')+(err?', '+err+' fouten':'');
-  if(failed.length)t+='\n'+failed.slice(0,10).map(f=>f.name+': '+f.reason).join('\n')+(failed.length>10?'\n...':'');
+  if(err)t+='\n'+Object.keys(reasons).map(k=>reasons[k]+'x '+k).join('\n');
+  if(failed.length)t+='\n'+failed.slice(0,5).map(f=>f.name+': '+f.reason).join('\n')+(failed.length>5?'\n...':'');
   msg(t,err?'err':'ok');
 }
 function go(e){const a=e.target.closest('[data-go]');if(a)loadDirs(a.dataset.go);}
@@ -826,8 +827,10 @@ def dotify_after_title(stem: str) -> str:
     if stem[pos - 1] in "([":
         pos -= 1
     title = stem[:pos].rstrip(" .-_")
-    rest = re.sub(r"[(\[]((?:19|20)\d{2})[)\]]", r"\1", stem[pos:].strip())
-    rest = re.sub(r"\s+", ".", rest)
+    rest = stem[pos:].strip()
+    rest = re.sub(r"\s[+&]\s", " ", rest)          # losse '+' / '&' tussen woorden
+    rest = re.sub(r"[()\[\]{}]", " ", rest)         # haakjes om jaar/tags weg, inhoud blijft
+    rest = re.sub(r"\s+", ".", rest.strip())
     return title + "." + rest if title and rest else stem
 
 
@@ -876,13 +879,24 @@ def build_new_name(stem: str, vtag, atag, res=None, year=None) -> str:
     # 2) videocodec: bestaande tag vervangen
     had_v = False
     if vtag:
+        spans = []
         for pat in OLD_VIDEO_PATTERNS:
-            stem, n = pat.subn(vtag, stem)
-            if n:
-                had_v = True
-                break
-        if not had_v and re.search(r"\b" + re.escape(vtag) + r"\b", stem):
-            had_v = True
+            for m in pat.finditer(stem):
+                spans.append((m.start(), m.end()))
+        spans.sort()
+        kept = []
+        for sp in spans:                      # overlappende treffers negeren
+            if not kept or sp[0] >= kept[-1][1]:
+                kept.append(sp)
+        for i in range(len(kept) - 1, -1, -1):   # van achter naar voren, indexen blijven kloppen
+            st, en = kept[i]
+            if i == 0:
+                stem = stem[:st] + vtag + stem[en:]          # eerste tag -> juiste codec
+            else:
+                if st > 0 and stem[st - 1] in " .-_":
+                    st -= 1
+                stem = stem[:st] + stem[en:]                 # dubbele codec-tags weg
+        had_v = bool(kept) or bool(re.search(r"\b" + re.escape(vtag) + r"\b", stem))
 
     # 3) ontbrekend jaar (uit mapnaam) en resolutie invoegen
     tokens = []
@@ -1232,7 +1246,7 @@ def api_apply():
         if not isinstance(paths, list):
             return jsonify({"error": "geen bestanden opgegeven"}), 400
         renamed = side_renamed = errors = 0
-        failed, updated = [], []
+        failed, updated, reasons = [], [], {}
         for raw in paths:
             p = safe_path(raw)
             if not p:
@@ -1244,6 +1258,7 @@ def api_apply():
                 continue
             if item["conflict"]:
                 errors += 1
+                reasons["doelnaam bestaat al"] = reasons.get("doelnaam bestaat al", 0) + 1
                 failed.append({"name": item["name"], "reason": "doelnaam bestaat al"})
                 continue
             pairs = [(p, p.with_name(item["new_name"]))]
@@ -1262,7 +1277,14 @@ def api_apply():
                     except OSError:
                         pass
                 errors += 1
-                failed.append({"name": item["name"], "reason": str(e)})
+                if isinstance(e, PermissionError):
+                    reason = (f"geen schrijfrechten op de map (container draait als "
+                              f"{os.getuid()}:{os.getgid()}): {p.parent.name}")
+                    reasons["geen schrijfrechten op de map"] = reasons.get("geen schrijfrechten op de map", 0) + 1
+                else:
+                    reason = str(e)
+                    reasons["andere fout"] = reasons.get("andere fout", 0) + 1
+                failed.append({"name": item["name"], "reason": reason})
                 continue
             renamed += 1
             side_renamed += len(pairs) - 1
@@ -1274,7 +1296,7 @@ def api_apply():
         cache.commit()
         patch_job(updated)
         return jsonify({"renamed": renamed, "sidecars": side_renamed, "errors": errors,
-                        "failed": failed[:50], "updated": updated})
+                        "failed": failed[:50], "reasons": reasons, "updated": updated})
 
 
 def _cli():
