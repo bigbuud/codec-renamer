@@ -147,7 +147,6 @@ if not _totp_secret:
         _totp_secret = _totp_file.read_text().strip().upper() or None
     except OSError:
         _totp_secret = None
-_pending = {"secret": None}       # secret tijdens het instellen van 2FA
 _last_counter = [0]               # voorkomt dat dezelfde code twee keer werkt
 
 
@@ -184,9 +183,20 @@ def new_totp_secret() -> str:
 
 
 def otpauth_uri(secret: str) -> str:
-    label = urllib.parse.quote(f"{ISSUER}:{AUTH_USER}")
-    return (f"otpauth://totp/{label}?secret={secret}"
-            f"&issuer={urllib.parse.quote(ISSUER)}&algorithm=SHA1&digits=6&period=30")
+    q = urllib.parse.quote
+    return f"otpauth://totp/{q(ISSUER)}:{q(AUTH_USER)}?secret={secret}&issuer={q(ISSUER)}"
+
+
+def qr_img_tag(uri: str) -> str:
+    """Scherpe PNG (geen SVG-schaling): pixel-exact, dus goed scanbaar op elk scherm."""
+    import io
+    qr = segno.make(uri, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=6, border=4, dark="#000000", light="#ffffff")
+    w, h = qr.symbol_size(scale=6, border=4)
+    data = base64.b64encode(buf.getvalue()).decode()
+    return (f"<img alt='QR-code voor je authenticator-app' width='{w}' height='{h}' "
+            f"src='data:image/png;base64,{data}'>")
 
 
 def save_totp(secret: str) -> bool:
@@ -263,7 +273,7 @@ input{width:100%;background:#0a0c10;border:1px solid #232838;color:#e6e8ee;paddi
 button{margin-top:18px;width:100%;background:#5b8cff;border:0;color:#fff;padding:11px;border-radius:8px;font-size:15px;cursor:pointer}
 .err{background:#2c1518;color:#e05d5d;padding:9px 12px;border-radius:8px;margin-bottom:12px;font-size:14px}
 .note{color:#8b93a7;font-size:13px;margin-top:14px}code{background:#0a0c10;padding:2px 6px;border-radius:4px;word-break:break-all}
-.qr{background:#fff;border-radius:10px;padding:10px;display:flex;justify-content:center;margin:12px 0}.qr svg{width:100%;max-width:240px;height:auto}
+.qr{background:#fff;border-radius:10px;padding:8px;display:flex;justify-content:center;margin:12px 0}.qr img{max-width:100%;height:auto;image-rendering:pixelated;display:block}
 """
 
 
@@ -364,9 +374,10 @@ def setup_2fa():
     if totp_secret():                       # intussen al ingesteld
         session.pop("enroll", None)
         return redirect("/login")
-    if not _pending["secret"]:
-        _pending["secret"] = new_totp_secret()
-    secret = _pending["secret"]
+    # het te koppelen geheim zit in de (ondertekende) sessie: blijft kloppen bij herstart/meerdere tabbladen
+    secret = session.get("pending_secret")
+    if not secret or not _valid_b32(secret):
+        secret = session["pending_secret"] = new_totp_secret()
     err = ""
     if request.method == "POST":
         wait = blocked_for()
@@ -375,7 +386,7 @@ def setup_2fa():
         elif verify_totp(secret, request.form.get("code", "")):
             note_ok()
             saved = save_totp(secret)
-            _pending["secret"] = None
+            session.pop("pending_secret", None)
             session.pop("enroll", None)
             session["auth"] = True
             if saved:
@@ -388,17 +399,20 @@ def setup_2fa():
                 "<p><a href='/' style='color:#8db0ff'>Doorgaan</a></p>"))
         else:
             note_fail()
-            err = "Onjuiste code. Controleer de tijd op je telefoon en probeer opnieuw."
-    qr = segno.make(otpauth_uri(secret), error="m").svg_inline(
-        scale=5, border=2, dark="#000000", light="#ffffff")
+            err = ("Onjuiste code. Controleer of de tijd op je telefoon automatisch staat ingesteld "
+                   "(servertijd nu: " + time.strftime("%H:%M:%S", time.gmtime()) + " UTC) en of je de "
+                   "nieuwste code gebruikt.")
+    uri = otpauth_uri(secret)
     grouped = " ".join(secret[i:i + 4] for i in range(0, len(secret), 4))
     return auth_page("2FA instellen", (
         "<h1>🔐 2FA instellen</h1>" + err_html(err) +
         "<p>Scan deze QR-code met Google Authenticator (of Microsoft Authenticator, Aegis, 2FAS, ...) "
         "en vul daarna de 6-cijferige code in.</p>"
-        f"<div class='qr'>{qr}</div>"
-        f"<p class='note'>Lukt scannen niet? Voer handmatig in: <code>{html.escape(grouped)}</code> "
-        "(tijdgebonden, 6 cijfers).</p>"
+        f"<div class='qr'>{qr_img_tag(uri)}</div>"
+        f"<p class='note'>Op je telefoon zelf? <a href='{html.escape(uri)}' style='color:#8db0ff'>Open in je authenticator-app</a>.</p>"
+        f"<p class='note'>Lukt scannen niet? Kies in de app &ldquo;Voer een setup-sleutel in&rdquo;, "
+        f"type {html.escape(ISSUER)} als naam, deze sleutel: <code>{html.escape(grouped)}</code> "
+        "en kies <b>Tijdgebonden</b>.</p>"
         "<form method='post' action='/setup-2fa'><label>Code uit de app</label>"
         "<input name='code' inputmode='numeric' autocomplete='one-time-code' maxlength='7' "
         "placeholder='123456' required autofocus><button type='submit'>Bevestigen</button></form>"))
